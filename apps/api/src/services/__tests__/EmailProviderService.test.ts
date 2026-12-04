@@ -6,7 +6,7 @@ import {DomainService} from '../DomainService.js';
 import {EmailProviderService, decryptSecret} from '../EmailProviderService.js';
 import {ProviderNotConfiguredError} from '../providers/types.js';
 import type {SendEmailParams} from '../providers/types.js';
-import {buildResendEmailBody, mapResendDomainStatus} from '../providers/ResendProvider.js';
+import {buildResendEmailBody, mapResendDomainStatus, resendSendingStatus} from '../providers/ResendProvider.js';
 import * as SESService from '../SESService.js';
 
 /**
@@ -244,6 +244,49 @@ describe('EmailProviderService', () => {
         false,
       );
       expect(SESService.deleteIdentity).not.toHaveBeenCalled();
+    });
+
+    it('counts a domain as verified when only the optional tracking record is pending', async () => {
+      const project = await resendProject();
+      const partial = {
+        id: 'dom_3',
+        name: 'tracked.example.com',
+        status: 'partially_verified',
+        records: [
+          {record: 'DKIM', name: 'resend._domainkey', type: 'TXT', value: 'p=...', status: 'verified'},
+          {record: 'SPF', name: 'send', type: 'CNAME', value: 'send.forge.rmta.net', status: 'verified'},
+          {record: 'Tracking', name: 'links', type: 'CNAME', value: 'links2.resend-dns.com', status: 'pending'},
+        ],
+      };
+      const summary = {data: [{id: 'dom_3', name: 'tracked.example.com', status: 'partially_verified'}]};
+
+      // addDomain: list (not verified → ask Resend to check again)
+      resendResponds({body: summary}, {body: {object: 'domain', id: 'dom_3'}});
+      const domain = await DomainService.addDomain(project.id, 'tracked.example.com');
+
+      // checkVerification: list, detail
+      resendResponds({body: summary}, {body: partial});
+      const status = await DomainService.checkVerification(domain.id);
+      expect(status.verified).toBe(true);
+
+      // the 5-minute job reads the list, then the detail of a not-verified domain
+      resendResponds({body: summary}, {body: partial});
+      const provider = await EmailProviderService.forProject(project.id);
+      expect(await provider.getIdentities(['tracked.example.com'])).toEqual([
+        {domain: 'tracked.example.com', status: 'Success'},
+      ]);
+    });
+
+    it('keeps a domain pending while a sending record is still pending', () => {
+      expect(
+        resendSendingStatus({
+          status: 'pending',
+          records: [
+            {record: 'DKIM', status: 'verified'},
+            {record: 'SPF', status: 'pending'},
+          ],
+        }),
+      ).toBe('Pending');
     });
 
     it('maps Resend domain statuses onto the SES vocabulary', () => {

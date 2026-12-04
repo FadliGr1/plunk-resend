@@ -458,6 +458,20 @@ export function DomainsSettings({projectId}: DomainsSettingsProps) {
                 const sesRegion = config?.aws?.sesRegion;
                 // Fork: a provider other than SES (Resend) lists its own complete records
                 const providerRecords = Array.isArray(status.records) ? status.records : null;
+                const toProviderRecord = (record: ProviderDnsRecord, index: number, prefix: string) => ({
+                  key: `${prefix}-${index}`,
+                  type: (['CNAME', 'MX', 'TXT'].includes(record.type) ? record.type : 'TXT') as 'CNAME' | 'MX' | 'TXT',
+                  fields: [
+                    {
+                      label: record.status ? `Name (${record.status})` : 'Name',
+                      value: record.name,
+                      suffix: `.${domain.domain}`,
+                    },
+                    ...(record.priority !== undefined ? [{label: 'Priority', value: String(record.priority)}] : []),
+                    {label: 'Value', value: record.value},
+                  ],
+                });
+                const isTracking = (record: ProviderDnsRecord) => record.record.toLowerCase() === 'tracking';
                 const dnsGroups: DnsRecordGroup[] = providerRecords
                   ? [
                       {
@@ -465,21 +479,25 @@ export function DomainsSettings({projectId}: DomainsSettingsProps) {
                         label: 'Sending (Resend)',
                         hint: 'Required',
                         collapsible: false,
-                        records: providerRecords.map((record, index) => ({
-                          key: `provider-${index}`,
-                          type: (['CNAME', 'MX', 'TXT'].includes(record.type) ? record.type : 'TXT') as
-                            | 'CNAME'
-                            | 'MX'
-                            | 'TXT',
-                          fields: [
-                            {label: 'Name', value: record.name, suffix: `.${domain.domain}`},
-                            ...(record.priority !== undefined
-                              ? [{label: 'Priority', value: String(record.priority)}]
-                              : []),
-                            {label: 'Value', value: record.value},
-                          ],
-                        })),
+                        records: providerRecords
+                          .filter(r => !isTracking(r))
+                          .map((r, i) => toProviderRecord(r, i, 'provider')),
                       },
+                      ...(providerRecords.some(isTracking)
+                        ? [
+                            {
+                              key: 'provider-tracking',
+                              label: 'Click tracking (Resend)',
+                              hint: 'Optional',
+                              collapsible: true,
+                              description:
+                                'Only needed for click tracking. Use a subdomain that is not in use for anything else (for example links.your-domain), never your website.',
+                              records: providerRecords
+                                .filter(isTracking)
+                                .map((r, i) => toProviderRecord(r, i, 'provider-tracking')),
+                            },
+                          ]
+                        : []),
                     ]
                   : [
                       {

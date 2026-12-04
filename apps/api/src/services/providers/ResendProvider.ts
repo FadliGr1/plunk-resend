@@ -65,6 +65,23 @@ export function mapResendDomainStatus(status: string | undefined): string {
   }
 }
 
+/**
+ * Whether a domain can send, from its detail. Resend reports the whole domain as not verified
+ * while any record is pending, including the optional click-tracking CNAME, yet mail goes
+ * out once the sending records (DKIM and the SPF/bounce records) are verified. So the
+ * domain counts as verified when every record except tracking is.
+ */
+export function resendSendingStatus(detail: {status?: string; records?: {record?: string; status?: string}[]}): string {
+  if (detail.status === 'verified') {
+    return 'Success';
+  }
+  const sending = (detail.records ?? []).filter(r => (r.record ?? '').toLowerCase() !== 'tracking');
+  if (sending.length > 0 && sending.every(r => r.status === 'verified')) {
+    return 'Success';
+  }
+  return mapResendDomainStatus(detail.status);
+}
+
 /** `"Name" <email>`, quoting the display name so commas and the like cannot split the address list. */
 export function formatResendAddress(name: string | undefined, email: string): string {
   const trimmed = name?.trim();
@@ -252,10 +269,20 @@ export class ResendProvider implements EmailProvider {
 
   public async getIdentities(domains: string[]): Promise<{domain: string; status: string}[]> {
     const all = await this.listDomains();
-    return domains.map(domain => {
+    const result: {domain: string; status: string}[] = [];
+    for (const domain of domains) {
       const match = all.find(d => d.name.toLowerCase() === domain.toLowerCase());
-      return {domain, status: match ? mapResendDomainStatus(match.status) : 'NotStarted'};
-    });
+      if (!match) {
+        result.push({domain, status: 'NotStarted'});
+      } else if (match.status === 'verified') {
+        result.push({domain, status: 'Success'});
+      } else {
+        // The list only has the overall status; the records decide (see resendSendingStatus)
+        const detail = await this.request<ResendDomainDetail>('GET', `/domains/${match.id}`);
+        result.push({domain, status: resendSendingStatus(detail)});
+      }
+    }
+    return result;
   }
 
   public async getDomainVerificationAttributes(domain: string): Promise<DomainVerification> {
@@ -275,7 +302,7 @@ export class ResendProvider implements EmailProvider {
       ...(r.status !== undefined && {status: r.status}),
     }));
 
-    return {domain, tokens: [], status: mapResendDomainStatus(detail.status), records};
+    return {domain, tokens: [], status: resendSendingStatus(detail), records};
   }
 
   public async disableFeedbackForwarding(): Promise<void> {
