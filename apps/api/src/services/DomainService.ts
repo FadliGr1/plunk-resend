@@ -9,12 +9,7 @@ import {HttpException} from '../exceptions/index.js';
 import {Keys} from './keys.js';
 import {MembershipService} from './MembershipService.js';
 import {NtfyService} from './NtfyService.js';
-import {
-  deleteIdentity,
-  disableFeedbackForwarding,
-  getDomainVerificationAttributes,
-  verifyDomain,
-} from './SESService.js';
+import {EmailProviderService} from './EmailProviderService.js';
 
 export class DomainService {
   /**
@@ -42,8 +37,9 @@ export class DomainService {
    * Add a new domain to a project and start verification
    */
   public static async addDomain(projectId: string, domain: string) {
-    // Start verification process with AWS SES
-    const dkimTokens = await verifyDomain(domain);
+    // Start verification with the project's email provider (AWS SES unless changed)
+    const provider = await EmailProviderService.forProject(projectId);
+    const dkimTokens = await provider.verifyDomain(domain);
 
     // Create domain record
     const newDomain = await prisma.domain.create({
@@ -76,7 +72,8 @@ export class DomainService {
       throw new Error('Domain not found');
     }
 
-    const attributes = await getDomainVerificationAttributes(domain.domain);
+    const provider = await EmailProviderService.forProject(domain.projectId);
+    const attributes = await provider.getDomainVerificationAttributes(domain.domain);
 
     // If domain failed verification, retry
     if (attributes.status === 'Failed') {
@@ -89,7 +86,7 @@ export class DomainService {
 
       while (attempt < maxAttempts && !success) {
         try {
-          await verifyDomain(domain.domain);
+          await provider.verifyDomain(domain.domain);
           success = true;
           signale.success(`[DOMAIN-SERVICE] Restarted verification for ${domain.domain}`);
         } catch (e: unknown) {
@@ -129,7 +126,7 @@ export class DomainService {
 
       // Disable feedback forwarding for verified domain
       try {
-        await disableFeedbackForwarding(domain.domain);
+        await provider.disableFeedbackForwarding(domain.domain);
         signale.info(`[DOMAIN-SERVICE] Disabled feedback forwarding for ${domain.domain}`);
       } catch (error) {
         signale.error(`[DOMAIN-SERVICE] Error disabling feedback forwarding for ${domain.domain}:`, error);
@@ -216,6 +213,8 @@ export class DomainService {
       domain: domain.domain,
       tokens: attributes.tokens,
       status: attributes.status,
+      // Fork: providers other than SES list complete DNS records (shown in Settings → Domains)
+      ...(attributes.records && {records: attributes.records}),
       verified: attributes.status === 'Success',
     };
   }
@@ -310,8 +309,10 @@ export class DomainService {
     // If domain is not used by any other project, remove it from AWS SES
     if (!domainExistsElsewhere) {
       try {
-        await deleteIdentity(domainName);
-        signale.info(`[DOMAIN] Removed AWS SES identity for ${domainName} (no longer used by any project)`);
+        // The provider of the project the domain was removed from (Resend leaves it in place)
+        const provider = await EmailProviderService.forProject(domain.projectId);
+        await provider.deleteIdentity(domainName);
+        signale.info(`[DOMAIN] Removed ${provider.id} identity for ${domainName} (no longer used by any project)`);
       } catch (error) {
         // Log error but don't fail the domain removal if AWS cleanup fails
         signale.error(`[DOMAIN] Failed to remove AWS SES identity for ${domainName}:`, error);

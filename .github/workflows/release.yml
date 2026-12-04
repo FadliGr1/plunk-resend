@@ -11,6 +11,8 @@ permissions:
 
 jobs:
   release-please:
+    # Fork: releases and npm packages are upstream's (useplunk/plunk) to publish
+    if: github.repository == 'useplunk/plunk'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

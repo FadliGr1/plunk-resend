@@ -132,12 +132,39 @@ model Project {
   idempotencyKeys IdempotencyKey[]
   throttleClaims  ThrottleClaim[]
 
+  // Fork: which service sends this project's email (null row = AWS SES, as upstream)
+  emailProviderSettings EmailProviderSettings?
+
   // Timestamps
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([cardVerification, cardVerificationAt]) // Supports the reconciliation sweep
   @@map("projects")
+}
+
+/// Fork: per-project email sending provider. A project without a row sends through AWS SES,
+/// exactly as upstream Plunk does. Secrets are stored AES-256-GCM encrypted (see
+/// EmailProviderService) and are never returned by the API.
+model EmailProviderSettings {
+  id String @id @default(uuid())
+
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  projectId String  @unique
+
+  activeProvider EmailProviderType @default(SES)
+
+  sesEnabled Boolean @default(true)
+
+  resendEnabled       Boolean @default(false)
+  resendApiKey        String? // encrypted
+  resendWebhookSecret String? // encrypted
+  resendRateLimit     Int     @default(2) // requests per second, shared with anything else using the same Resend team
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("email_provider_settings")
 }
 
 model Membership {
@@ -852,6 +879,11 @@ enum AuthMethod {
   PASSWORD
   GOOGLE_OAUTH
   GITHUB_OAUTH
+}
+
+enum EmailProviderType {
+  SES
+  RESEND
 }
 
 enum Role {

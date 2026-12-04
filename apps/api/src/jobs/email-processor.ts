@@ -19,6 +19,7 @@ import signale from 'signale';
 import {
   DASHBOARD_URI,
   EMAIL_RATE_LIMIT_PER_SECOND,
+  SES_CONFIGURED,
   EMAIL_WORKER_CONCURRENCY,
   EMAIL_WORKER_MAX_CONCURRENCY,
 } from '../app/constants.js';
@@ -37,7 +38,8 @@ import {EventService} from '../services/EventService.js';
 import {MeterService} from '../services/MeterService.js';
 import {emailQueue} from '../services/QueueService.js';
 import {SecurityService} from '../services/SecurityService.js';
-import {getSendingQuota, sendRawEmail} from '../services/SESService.js';
+import {EmailProviderService} from '../services/EmailProviderService.js';
+import {getSendingQuota} from '../services/SESService.js';
 import {ThrottleService} from '../services/ThrottleService.js';
 
 /** A delayed job may fire a little before its time; within this, a scheduled email is due */
@@ -54,6 +56,13 @@ async function getEmailRateLimit(): Promise<number> {
   if (EMAIL_RATE_LIMIT_PER_SECOND !== undefined) {
     signale.info(`[EMAIL-PROCESSOR] Using rate limit from environment: ${EMAIL_RATE_LIMIT_PER_SECOND} emails/second`);
     return EMAIL_RATE_LIMIT_PER_SECOND;
+  }
+
+  // Fork: without SES credentials there is no quota to read; Resend projects are throttled
+  // by their own per-team limit inside the provider.
+  if (!SES_CONFIGURED) {
+    signale.info(`[EMAIL-PROCESSOR] AWS SES not configured, using default: ${DEFAULT_RATE_LIMIT} emails/second`);
+    return DEFAULT_RATE_LIMIT;
   }
 
   // Try to fetch from AWS SES
@@ -302,8 +311,8 @@ export async function processEmailJob(emailId: string): Promise<void> {
       throw new Error(`Project ${email.projectId} has been disabled due to a policy violation`);
     }
 
-    // Send via AWS SES
-    const result = await sendRawEmail({
+    // Send through the project's email provider (AWS SES unless changed in Settings)
+    const result = await EmailProviderService.sendEmail(email.projectId, {
       from: {
         name: fromName,
         email: fromEmail,

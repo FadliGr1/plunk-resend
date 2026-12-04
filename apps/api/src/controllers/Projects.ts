@@ -1,10 +1,14 @@
-import {Controller, Delete, Get, Middleware, Patch, Post} from '@overnightjs/core';
+import {Controller, Delete, Get, Middleware, Patch, Post, Put} from '@overnightjs/core';
 import type {NextFunction, Request, Response} from 'express';
 import {MembershipSchemas, UtilitySchemas} from '@plunk/shared';
+import {z} from 'zod';
+
+import {API_URI} from '../app/constants.js';
 
 import {prisma} from '../database/prisma.js';
 import {HttpException} from '../exceptions/index.js';
 import {requireAuth, requireEmailVerified} from '../middleware/auth.js';
+import {EmailProviderService} from '../services/EmailProviderService.js';
 import {MembershipService} from '../services/MembershipService.js';
 import {SecurityService} from '../services/SecurityService.js';
 import {CatchAsync} from '../utils/asyncHandler.js';
@@ -260,5 +264,76 @@ export class Projects {
       success: true,
       data: {message: 'Member removed successfully'},
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Fork: email sending providers (Settings → Email providers)
+  // ---------------------------------------------------------------------------
+
+  private static readonly emailProviderSchema = z
+    .object({
+      activeProvider: z.enum(['SES', 'RESEND']).optional(),
+      sesEnabled: z.boolean().optional(),
+      resendEnabled: z.boolean().optional(),
+      // A string replaces the stored secret, null removes it, absent leaves it as it is
+      resendApiKey: z.string().trim().min(1).max(256).nullable().optional(),
+      resendWebhookSecret: z
+        .string()
+        .trim()
+        .regex(/^whsec_[A-Za-z0-9+/=]+$/, 'A Resend signing secret starts with whsec_')
+        .nullable()
+        .optional(),
+      resendRateLimit: z.number().int().min(1).max(100).optional(),
+    })
+    .strict();
+
+  /** Admins only, and only from the dashboard: an API key must not be able to swap providers. */
+  private static async requireProviderAdmin(res: Response, projectId: string) {
+    const auth = res.locals.auth;
+    if (auth.type !== 'jwt' || !auth.userId) {
+      throw new HttpException(403, 'Email providers can only be changed from the dashboard');
+    }
+    await MembershipService.requireAdminAccess(auth.userId, projectId);
+  }
+
+  private static webhookUrl(projectId: string) {
+    return `${API_URI.replace(/\/$/, '')}/webhooks/resend/${projectId}`;
+  }
+
+  /**
+   * GET /projects/:id/email-provider
+   * Which providers are on, which one sends, and whether secrets are set (never the secrets).
+   */
+  @Get(':id/email-provider')
+  @Middleware([requireAuth, requireEmailVerified])
+  @CatchAsync
+  private async getEmailProvider(req: Request, res: Response, _next: NextFunction) {
+    const {id} = UtilitySchemas.id.parse(req.params);
+    await Projects.requireProviderAdmin(res, id);
+
+    const settings = await EmailProviderService.getSettings(id);
+    return res.json({success: true, data: EmailProviderService.toView(settings, Projects.webhookUrl(id))});
+  }
+
+  /**
+   * PUT /projects/:id/email-provider
+   */
+  @Put(':id/email-provider')
+  @Middleware([requireAuth, requireEmailVerified])
+  @CatchAsync
+  private async updateEmailProvider(req: Request, res: Response, _next: NextFunction) {
+    const {id} = UtilitySchemas.id.parse(req.params);
+    await Projects.requireProviderAdmin(res, id);
+
+    const update = Projects.emailProviderSchema.parse(req.body);
+
+    // Check a new key against Resend before storing it, so a typo shows up here and not as
+    // failed sends later
+    if (typeof update.resendApiKey === 'string') {
+      await EmailProviderService.checkResendKey(update.resendApiKey);
+    }
+
+    const saved = await EmailProviderService.update(id, update);
+    return res.json({success: true, data: EmailProviderService.toView(saved, Projects.webhookUrl(id))});
   }
 }

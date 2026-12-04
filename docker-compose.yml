@@ -109,7 +109,7 @@ services:
   # ============================================
 
   plunk:
-    image: ghcr.io/useplunk/plunk:latest
+    image: ghcr.io/fadligr1/plunk-resend:latest
     container_name: plunk
     restart: unless-stopped
     environment:

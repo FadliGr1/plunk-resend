@@ -72,7 +72,8 @@ jobs:
           else
             # Regular commit: use SHA tags only (no latest)
             SHORT_SHA="${GITHUB_SHA:0:7}"
-            TAGS="sha-${SHORT_SHA}"
+            # Fork: every push to next is a deployable build, so it is also `latest`
+            TAGS="sha-${SHORT_SHA},latest"
             echo "Building COMMIT with tags: $TAGS"
           fi
           echo "tags=$TAGS" >> $GITHUB_OUTPUT

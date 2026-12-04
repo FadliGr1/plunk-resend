@@ -27,6 +27,8 @@ on:
 
 jobs:
   publish:
+    # Fork: releases and npm packages are upstream's (useplunk/plunk) to publish
+    if: github.repository == 'useplunk/plunk'
     runs-on: ubuntu-latest
     permissions:
       contents: read

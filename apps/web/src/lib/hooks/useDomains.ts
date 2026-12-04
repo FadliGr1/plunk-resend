@@ -9,6 +9,17 @@ export interface DomainVerificationStatus {
   tokens: string[];
   status: string;
   verified: boolean;
+  /** Fork: complete DNS records from providers other than SES (Resend) */
+  records?: ProviderDnsRecord[];
+}
+
+export interface ProviderDnsRecord {
+  record: string;
+  name: string;
+  type: string;
+  value: string;
+  priority?: number;
+  status?: string;
 }
 
 /**

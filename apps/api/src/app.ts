@@ -20,6 +20,7 @@ import {
   RATE_LIMIT_SEND_PER_SECOND,
   RATE_LIMIT_TRACK_PER_SECOND,
   S3_ENABLED,
+  SES_CONFIGURED,
   SMTP_ENABLED,
   STRIPE_ENABLED,
   TRACKING_TOGGLE_ENABLED,
@@ -72,6 +73,8 @@ const server = new (class extends Server {
 
     // Specify that we need raw json for the webhook
     this.app.use('/webhooks/incoming/stripe', raw({type: 'application/json'}));
+    // Fork: Resend's Svix signature covers the exact bytes, so this webhook needs them too
+    this.app.use('/webhooks/resend', raw({type: '*/*', limit: '1mb'}));
 
     // Set the content-type to JSON for any request coming from AWS SNS
     this.app.use(function (req, res, next) {
@@ -485,7 +488,9 @@ void prisma.$connect().then(async () => {
   }
 
   // Not awaited: a slow SES response must not hold up scheduling the background jobs below
-  void verifyConfigurationSets();
+  if (SES_CONFIGURED) {
+    void verifyConfigurationSets();
+  }
 
   // Set up repeatable job for domain verification (BullMQ)
   // Run every 5 minutes to check domain verification status with AWS SES

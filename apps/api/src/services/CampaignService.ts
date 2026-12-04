@@ -28,7 +28,7 @@ import {QueueService} from './QueueService.js';
 import {SegmentService} from './SegmentService.js';
 import {Keys} from './keys.js';
 import {DASHBOARD_URI, STRIPE_ENABLED} from '../app/constants.js';
-import {sendRawEmail} from './SESService.js';
+import {EmailProviderService} from './EmailProviderService.js';
 
 const BATCH_SIZE = 500; // Number of emails to process per batch (increased for better performance)
 
@@ -1456,7 +1456,7 @@ export class CampaignService {
     });
 
     // Prepare the email content (no variable replacement for test emails)
-    await sendRawEmail({
+    await EmailProviderService.sendEmail(projectId, {
       from: {
         name: campaign.fromName || project.name || 'Plunk',
         email: campaign.from,

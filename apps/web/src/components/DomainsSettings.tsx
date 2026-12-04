@@ -23,6 +23,7 @@ import {
 } from '@plunk/ui';
 import {Check, CheckCircle2, ChevronDown, Copy, Globe, RefreshCw, Trash2, XCircle} from 'lucide-react';
 import {useConfig} from '../lib/hooks/useConfig';
+import type {ProviderDnsRecord} from '../lib/hooks/useDomains';
 import {useAddDomain, useCheckDomainVerification, useDomains, useRemoveDomain} from '../lib/hooks/useDomains';
 import {StatusMessage} from './StatusMessage';
 import {CopiedSwap} from './CopiedSwap';
@@ -199,7 +200,10 @@ export function DomainsSettings({projectId}: DomainsSettingsProps) {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [selectedDomain, setSelectedDomain] = useState<string | null>(null);
   const [verificationStatus, setVerificationStatus] = useState<{
-    [key: string]: boolean | string | {tokens: string[] | null; status: string; verified: boolean};
+    [key: string]:
+      | boolean
+      | string
+      | {tokens: string[] | null; status: string; verified: boolean; records?: ProviderDnsRecord[]};
   }>({});
   const [checkingVerification, setCheckingVerification] = useState<string | null>(null);
   const [copiedToken, setCopiedToken] = useState<string | null>(null);
@@ -307,7 +311,10 @@ export function DomainsSettings({projectId}: DomainsSettingsProps) {
       form.reset();
       showMessage('success', `Domain ${values.domain} added. Add the DNS records below to verify it.`);
     } catch (error) {
-      showMessage('error', error instanceof Error ? error.message : 'Couldn’t add the domain. Check the spelling and try again.');
+      showMessage(
+        'error',
+        error instanceof Error ? error.message : 'Couldn’t add the domain. Check the spelling and try again.',
+      );
     }
   };
 
@@ -344,7 +351,10 @@ export function DomainsSettings({projectId}: DomainsSettingsProps) {
         showMessage('error', `Domain ${status.domain} is not yet verified. Please check your DNS records.`);
       }
     } catch (error) {
-      showMessage('error', error instanceof Error ? error.message : 'Couldn’t check verification. Try again in a moment.');
+      showMessage(
+        'error',
+        error instanceof Error ? error.message : 'Couldn’t check verification. Try again in a moment.',
+      );
     } finally {
       setCheckingVerification(null);
     }
@@ -377,7 +387,7 @@ export function DomainsSettings({projectId}: DomainsSettingsProps) {
     id: string;
     verified: boolean;
     dkimTokens: unknown;
-  }): {verified: boolean; tokens: unknown; status: string} => {
+  }): {verified: boolean; tokens: unknown; status: string; records?: ProviderDnsRecord[]} => {
     const status = verificationStatus[domain.id];
     if (status && typeof status === 'object' && 'verified' in status) {
       return status;
@@ -446,24 +456,49 @@ export function DomainsSettings({projectId}: DomainsSettingsProps) {
                 const mailFromSubdomain = config?.aws?.mailFromSubdomain ?? 'plunk';
                 const mailFromHost = `${mailFromSubdomain}.${domain.domain}`;
                 const sesRegion = config?.aws?.sesRegion;
-                const dnsGroups: DnsRecordGroup[] = [
-                  {
-                    key: 'sending',
-                    label: 'Sending',
-                    hint: 'Required',
-                    collapsible: false,
-                    records: ((status.tokens as string[] | null) ?? []).map((token, index) => ({
-                      key: `dkim-${index}`,
-                      type: 'CNAME',
-                      fields: [
-                        {label: 'Name', value: `${token}._domainkey`, suffix: `.${domain.domain}`},
-                        {label: 'Value', value: `${token}.dkim.amazonses.com`},
-                      ],
-                    })),
-                  },
-                ];
+                // Fork: a provider other than SES (Resend) lists its own complete records
+                const providerRecords = Array.isArray(status.records) ? status.records : null;
+                const dnsGroups: DnsRecordGroup[] = providerRecords
+                  ? [
+                      {
+                        key: 'provider',
+                        label: 'Sending (Resend)',
+                        hint: 'Required',
+                        collapsible: false,
+                        records: providerRecords.map((record, index) => ({
+                          key: `provider-${index}`,
+                          type: (['CNAME', 'MX', 'TXT'].includes(record.type) ? record.type : 'TXT') as
+                            | 'CNAME'
+                            | 'MX'
+                            | 'TXT',
+                          fields: [
+                            {label: 'Name', value: record.name, suffix: `.${domain.domain}`},
+                            ...(record.priority !== undefined
+                              ? [{label: 'Priority', value: String(record.priority)}]
+                              : []),
+                            {label: 'Value', value: record.value},
+                          ],
+                        })),
+                      },
+                    ]
+                  : [
+                      {
+                        key: 'sending',
+                        label: 'Sending',
+                        hint: 'Required',
+                        collapsible: false,
+                        records: ((status.tokens as string[] | null) ?? []).map((token, index) => ({
+                          key: `dkim-${index}`,
+                          type: 'CNAME',
+                          fields: [
+                            {label: 'Name', value: `${token}._domainkey`, suffix: `.${domain.domain}`},
+                            {label: 'Value', value: `${token}.dkim.amazonses.com`},
+                          ],
+                        })),
+                      },
+                    ];
 
-                if (sesRegion) {
+                if (sesRegion && !providerRecords) {
                   dnsGroups.push(
                     {
                       key: 'mail-from',
@@ -557,7 +592,16 @@ export function DomainsSettings({projectId}: DomainsSettingsProps) {
                       </div>
                     </div>
 
-                    {Array.isArray(status.tokens) && (status.tokens as string[]).length > 0 && (
+                    {!status.verified &&
+                      !providerRecords &&
+                      !(Array.isArray(status.tokens) && (status.tokens as string[]).length > 0) && (
+                        <p className="mt-3 text-xs text-neutral-500">
+                          Hit refresh to check this domain and load its DNS records.
+                        </p>
+                      )}
+
+                    {((Array.isArray(status.tokens) && (status.tokens as string[]).length > 0) ||
+                      (providerRecords && providerRecords.length > 0)) && (
                       <div className="mt-3">
                         <button
                           onClick={() =>
@@ -585,7 +629,8 @@ export function DomainsSettings({projectId}: DomainsSettingsProps) {
                               </p>
                             )}
                             <p className="mt-0.5 text-xs text-neutral-500">
-                              Names are relative to {domain.domain}. Add it back if your provider asks for the full name.
+                              Names are relative to {domain.domain}. Add it back if your provider asks for the full
+                              name.
                             </p>
 
                             <div className="mt-2">

@@ -39,6 +39,7 @@ import {
   KeyRound,
   Mail,
   RotateCcw,
+  Send,
   Settings as SettingsIcon,
   Shield,
   Users,
@@ -47,6 +48,7 @@ import type {z} from 'zod';
 import {useRouter} from 'next/router';
 import {DashboardLayout} from '../../components/DashboardLayout';
 import {DomainsSettings} from '../../components/DomainsSettings';
+import {EmailProviderSettings} from '../../components/EmailProviderSettings';
 import {BillingLimits} from '../../components/BillingLimits';
 import {BillingConsumption} from '../../components/BillingConsumption';
 import {BillingInvoices} from '../../components/BillingInvoices';
@@ -65,7 +67,7 @@ import {useProjectSecurity} from '../../lib/hooks/useProjectSecurity';
 import useSWR from 'swr';
 import {StatusMessage} from '../../components/StatusMessage';
 
-type TabId = 'general' | 'billing' | 'domains' | 'smtp' | 'data' | 'team' | 'security';
+type TabId = 'general' | 'billing' | 'domains' | 'providers' | 'smtp' | 'data' | 'team' | 'security';
 
 interface Tab {
   id: TabId;
@@ -92,6 +94,7 @@ const buildTabs = (options: {billingEnabled: boolean; smtpEnabled: boolean}): Ta
     {id: 'security', label: 'Security', icon: Shield},
     {id: 'billing', label: 'Billing', icon: CreditCard, condition: billingEnabled},
     {id: 'domains', label: 'Domains', icon: Globe},
+    {id: 'providers', label: 'Email providers', icon: Send},
     {id: 'smtp', label: 'SMTP', icon: Mail, condition: smtpEnabled},
     {id: 'data', label: 'Data', icon: Database},
   ];
@@ -276,10 +279,7 @@ export default function Settings() {
       setIsLoadingBilling(true);
       setErrorMessage(null);
 
-      const response = await network.fetch<{url: string}>(
-        'POST',
-        `/users/@me/projects/${activeProject.id}/checkout`,
-      );
+      const response = await network.fetch<{url: string}>('POST', `/users/@me/projects/${activeProject.id}/checkout`);
 
       // Redirect to Stripe checkout
       if (response.url) {
@@ -312,7 +312,9 @@ export default function Settings() {
         window.location.href = response.url;
       }
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : 'Couldn’t open the billing portal. Try again in a moment.');
+      setErrorMessage(
+        error instanceof Error ? error.message : 'Couldn’t open the billing portal. Try again in a moment.',
+      );
       setIsLoadingBilling(false);
     }
   };
@@ -405,210 +407,215 @@ export default function Settings() {
             {/* General Tab */}
             <TabsContent value="general">
               <div className="space-y-6">
-              <Card>
-                <CardHeader>
-                  <CardTitle>Project settings</CardTitle>
-                </CardHeader>
-                <CardContent>
-                  <Form {...form}>
-                    <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-6">
-                      <FormField
-                        control={form.control}
-                        name="name"
-                        render={({field}) => (
-                          <FormItem>
-                            <FormLabel>Project name</FormLabel>
-                            <FormControl>
-                              <Input placeholder="e.g., Acme" {...field} />
-                            </FormControl>
-                            <FormMessage />
-                          </FormItem>
-                        )}
-                      />
-
-                      {/* Email Tracking Mode - only show if feature is available */}
-                      {trackingToggleEnabled && (
+                <Card>
+                  <CardHeader>
+                    <CardTitle>Project settings</CardTitle>
+                  </CardHeader>
+                  <CardContent>
+                    <Form {...form}>
+                      <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-6">
                         <FormField
                           control={form.control}
-                          name="tracking"
+                          name="name"
                           render={({field}) => (
                             <FormItem>
-                              <FormLabel>Email tracking</FormLabel>
-                              <Select onValueChange={field.onChange} defaultValue={field.value}>
+                              <FormLabel>Project name</FormLabel>
+                              <FormControl>
+                                <Input placeholder="e.g., Acme" {...field} />
+                              </FormControl>
+                              <FormMessage />
+                            </FormItem>
+                          )}
+                        />
+
+                        {/* Email Tracking Mode - only show if feature is available */}
+                        {trackingToggleEnabled && (
+                          <FormField
+                            control={form.control}
+                            name="tracking"
+                            render={({field}) => (
+                              <FormItem>
+                                <FormLabel>Email tracking</FormLabel>
+                                <Select onValueChange={field.onChange} defaultValue={field.value}>
+                                  <FormControl>
+                                    <SelectTrigger>
+                                      <SelectValue placeholder="Select tracking mode" />
+                                    </SelectTrigger>
+                                  </FormControl>
+                                  <SelectContent>
+                                    <SelectItemWithDescription
+                                      value={TrackingMode.ENABLED}
+                                      title="Enabled"
+                                      description="Track opens and clicks for all emails"
+                                    />
+                                    <SelectItemWithDescription
+                                      value={TrackingMode.DISABLED}
+                                      title="Disabled"
+                                      description="No tracking for any emails"
+                                    />
+                                    <SelectItemWithDescription
+                                      value={TrackingMode.MARKETING_ONLY}
+                                      title="Marketing only"
+                                      description="Track only campaigns and workflow emails, not transactional"
+                                    />
+                                  </SelectContent>
+                                </Select>
+                                <FormDescription>
+                                  Control how email opens and clicks are tracked for this project.
+                                </FormDescription>
+                                <FormMessage />
+                              </FormItem>
+                            )}
+                          />
+                        )}
+
+                        {/* Language Selection */}
+                        <FormField
+                          control={form.control}
+                          name="language"
+                          render={({field}) => (
+                            <FormItem>
+                              <FormLabel>Customer language</FormLabel>
+                              <Select onValueChange={field.onChange} defaultValue={field.value || 'en'}>
                                 <FormControl>
                                   <SelectTrigger>
-                                    <SelectValue placeholder="Select tracking mode" />
+                                    <SelectValue placeholder="Select language" />
                                   </SelectTrigger>
                                 </FormControl>
                                 <SelectContent>
-                                  <SelectItemWithDescription
-                                    value={TrackingMode.ENABLED}
-                                    title="Enabled"
-                                    description="Track opens and clicks for all emails"
-                                  />
-                                  <SelectItemWithDescription
-                                    value={TrackingMode.DISABLED}
-                                    title="Disabled"
-                                    description="No tracking for any emails"
-                                  />
-                                  <SelectItemWithDescription
-                                    value={TrackingMode.MARKETING_ONLY}
-                                    title="Marketing only"
-                                    description="Track only campaigns and workflow emails, not transactional"
-                                  />
+                                  {SUPPORTED_LANGUAGES.map(lang => (
+                                    <SelectItem key={lang.code} value={lang.code}>
+                                      <div className="flex items-center gap-2">
+                                        <span>{lang.flag}</span>
+                                        <span>{lang.nativeName}</span>
+                                        <span className="text-neutral-500 text-xs">({lang.name})</span>
+                                      </div>
+                                    </SelectItem>
+                                  ))}
                                 </SelectContent>
                               </Select>
                               <FormDescription>
-                                Control how email opens and clicks are tracked for this project.
+                                Language for customer-facing pages (unsubscribe, preferences) and email footers.
                               </FormDescription>
                               <FormMessage />
                             </FormItem>
                           )}
                         />
-                      )}
 
-                      {/* Language Selection */}
-                      <FormField
-                        control={form.control}
-                        name="language"
-                        render={({field}) => (
-                          <FormItem>
-                            <FormLabel>Customer language</FormLabel>
-                            <Select onValueChange={field.onChange} defaultValue={field.value || 'en'}>
-                              <FormControl>
-                                <SelectTrigger>
-                                  <SelectValue placeholder="Select language" />
-                                </SelectTrigger>
-                              </FormControl>
-                              <SelectContent>
-                                {SUPPORTED_LANGUAGES.map(lang => (
-                                  <SelectItem key={lang.code} value={lang.code}>
-                                    <div className="flex items-center gap-2">
-                                      <span>{lang.flag}</span>
-                                      <span>{lang.nativeName}</span>
-                                      <span className="text-neutral-500 text-xs">({lang.name})</span>
-                                    </div>
-                                  </SelectItem>
-                                ))}
-                              </SelectContent>
-                            </Select>
-                            <FormDescription>
-                              Language for customer-facing pages (unsubscribe, preferences) and email footers.
-                            </FormDescription>
-                            <FormMessage />
-                          </FormItem>
-                        )}
-                      />
+                        {/* Success/Error Messages */}
+                        <StatusMessage success={successMessage} error={errorMessage} />
 
-                      {/* Success/Error Messages */}
-                      <StatusMessage success={successMessage} error={errorMessage} />
+                        <div className="flex justify-end">
+                          <Button type="submit" disabled={form.formState.isSubmitting}>
+                            {form.formState.isSubmitting ? 'Saving…' : 'Save Changes'}
+                          </Button>
+                        </div>
+                      </form>
+                    </Form>
+                  </CardContent>
+                </Card>
 
-                      <div className="flex justify-end">
-                        <Button type="submit" disabled={form.formState.isSubmitting}>
-                          {form.formState.isSubmitting ? 'Saving…' : 'Save Changes'}
+                {/* API Keys - Separate Card */}
+                <Card>
+                  <CardHeader>
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <CardTitle>API keys</CardTitle>
+                        <CardDescription>Use these keys to integrate with the Plunk API</CardDescription>
+                      </div>
+                      <Button type="button" variant="outline" size="sm" onClick={promptRegenerateKeys}>
+                        Regenerate keys
+                      </Button>
+                    </div>
+                  </CardHeader>
+                  <CardContent className="space-y-4">
+                    <ApiKeyDisplay
+                      label="Public key"
+                      value={activeProject.public}
+                      description="Use this key for client-side integrations"
+                    />
+                    <ApiKeyDisplay
+                      label="Secret key"
+                      value={activeProject.secret}
+                      description="Keep this key secure and never expose it publicly"
+                      isSecret
+                    />
+                  </CardContent>
+                </Card>
+
+                {/* Danger Zone - Separate Card */}
+                <Card className="border-red-200">
+                  <CardHeader className="border-b border-red-100 bg-red-50">
+                    <div className="flex items-center gap-3">
+                      <div className="p-2 bg-white rounded-lg shadow-sm border border-red-200">
+                        <AlertTriangle className="h-5 w-5 text-red-600" />
+                      </div>
+                      <div>
+                        <CardTitle className="text-lg text-red-900">Danger zone</CardTitle>
+                        <CardDescription className="text-red-700">
+                          Irreversible actions that affect your project data
+                        </CardDescription>
+                      </div>
+                    </div>
+                  </CardHeader>
+                  <CardContent className="p-0">
+                    <div className="divide-y divide-neutral-100">
+                      {/* Reset Project */}
+                      <div className="flex items-start justify-between gap-4 px-6 py-5">
+                        <div className="flex-1">
+                          <div className="flex items-center gap-2 mb-1.5">
+                            <Database className="h-4 w-4 text-amber-700" />
+                            <h4 className="font-semibold text-neutral-900">Reset project data</h4>
+                          </div>
+                          <p className="text-sm text-neutral-600 mb-3">
+                            Clear all campaigns, contacts, workflows, templates, and events.
+                          </p>
+                          <div className="flex items-start gap-2 text-xs text-neutral-500">
+                            <span className="font-medium">Preserved:</span>
+                            <span>API keys, domains, billing information</span>
+                          </div>
+                        </div>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          onClick={() => setDialog({type: 'reset'})}
+                          className="shrink-0"
+                        >
+                          Reset data
                         </Button>
                       </div>
-                    </form>
-                  </Form>
-                </CardContent>
-              </Card>
 
-              {/* API Keys - Separate Card */}
-              <Card>
-                <CardHeader>
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <CardTitle>API keys</CardTitle>
-                      <CardDescription>Use these keys to integrate with the Plunk API</CardDescription>
-                    </div>
-                    <Button type="button" variant="outline" size="sm" onClick={promptRegenerateKeys}>
-                      Regenerate keys
-                    </Button>
-                  </div>
-                </CardHeader>
-                <CardContent className="space-y-4">
-                  <ApiKeyDisplay
-                    label="Public key"
-                    value={activeProject.public}
-                    description="Use this key for client-side integrations"
-                  />
-                  <ApiKeyDisplay
-                    label="Secret key"
-                    value={activeProject.secret}
-                    description="Keep this key secure and never expose it publicly"
-                    isSecret
-                  />
-                </CardContent>
-              </Card>
-
-              {/* Danger Zone - Separate Card */}
-              <Card className="border-red-200">
-                <CardHeader className="border-b border-red-100 bg-red-50">
-                  <div className="flex items-center gap-3">
-                    <div className="p-2 bg-white rounded-lg shadow-sm border border-red-200">
-                      <AlertTriangle className="h-5 w-5 text-red-600" />
-                    </div>
-                    <div>
-                      <CardTitle className="text-lg text-red-900">Danger zone</CardTitle>
-                      <CardDescription className="text-red-700">
-                        Irreversible actions that affect your project data
-                      </CardDescription>
-                    </div>
-                  </div>
-                </CardHeader>
-                <CardContent className="p-0">
-                  <div className="divide-y divide-neutral-100">
-                    {/* Reset Project */}
-                    <div className="flex items-start justify-between gap-4 px-6 py-5">
-                      <div className="flex-1">
-                        <div className="flex items-center gap-2 mb-1.5">
-                          <Database className="h-4 w-4 text-amber-700" />
-                          <h4 className="font-semibold text-neutral-900">Reset project data</h4>
+                      {/* Delete Project */}
+                      <div className="flex items-start justify-between gap-4 px-6 py-5 bg-red-50/40">
+                        <div className="flex-1">
+                          <div className="flex items-center gap-2 mb-1.5">
+                            <AlertTriangle className="h-4 w-4 text-red-600" />
+                            <h4 className="font-semibold text-red-900">Delete project</h4>
+                          </div>
+                          <p className="text-sm text-red-800 mb-3">
+                            Permanently delete this project and all associated data. This action{' '}
+                            <strong>cannot be undone</strong>.
+                            {activeProject?.subscription && ' Your subscription will be canceled.'}
+                          </p>
+                          <div className="flex items-center gap-2 text-xs">
+                            <span className="px-2 py-1 bg-red-100 text-red-700 rounded font-medium">
+                              Permanent deletion
+                            </span>
+                            <span className="text-red-600">All data will be lost</span>
+                          </div>
                         </div>
-                        <p className="text-sm text-neutral-600 mb-3">
-                          Clear all campaigns, contacts, workflows, templates, and events.
-                        </p>
-                        <div className="flex items-start gap-2 text-xs text-neutral-500">
-                          <span className="font-medium">Preserved:</span>
-                          <span>API keys, domains, billing information</span>
-                        </div>
+                        <Button
+                          type="button"
+                          variant="destructive"
+                          onClick={() => setDialog({type: 'delete'})}
+                          className="shrink-0"
+                        >
+                          Delete project
+                        </Button>
                       </div>
-                      <Button type="button" variant="outline" onClick={() => setDialog({type: 'reset'})} className="shrink-0">
-                        Reset data
-                      </Button>
                     </div>
-
-                    {/* Delete Project */}
-                    <div className="flex items-start justify-between gap-4 px-6 py-5 bg-red-50/40">
-                      <div className="flex-1">
-                        <div className="flex items-center gap-2 mb-1.5">
-                          <AlertTriangle className="h-4 w-4 text-red-600" />
-                          <h4 className="font-semibold text-red-900">Delete project</h4>
-                        </div>
-                        <p className="text-sm text-red-800 mb-3">
-                          Permanently delete this project and all associated data. This action{' '}
-                          <strong>cannot be undone</strong>.
-                          {activeProject?.subscription && ' Your subscription will be canceled.'}
-                        </p>
-                        <div className="flex items-center gap-2 text-xs">
-                          <span className="px-2 py-1 bg-red-100 text-red-700 rounded font-medium">
-                            Permanent deletion
-                          </span>
-                          <span className="text-red-600">All data will be lost</span>
-                        </div>
-                      </div>
-                      <Button
-                        type="button"
-                        variant="destructive"
-                        onClick={() => setDialog({type: 'delete'})}
-                        className="shrink-0"
-                      >
-                        Delete project
-                      </Button>
-                    </div>
-                  </div>
-                </CardContent>
-              </Card>
+                  </CardContent>
+                </Card>
               </div>
             </TabsContent>
 
@@ -762,6 +769,11 @@ export default function Settings() {
               <DomainsSettings projectId={activeProject.id} />
             </TabsContent>
 
+            {/* Email providers Tab (fork) */}
+            <TabsContent value="providers">
+              <EmailProviderSettings projectId={activeProject.id} />
+            </TabsContent>
+
             {/* SMTP Tab */}
             <TabsContent value="smtp">
               <SmtpSettings smtpConfig={smtpConfig} />
@@ -814,7 +826,6 @@ export default function Settings() {
           loadingText="Deleting…"
           variant="destructive"
         />
-
       </DashboardLayout>
     </>
   );

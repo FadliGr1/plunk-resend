@@ -19,12 +19,17 @@ import {
   htmlToPlainText,
 } from '../utils/mime.js';
 
+// Fork: the SDK refuses to construct a client without a region, and AWS_SES_REGION is optional
+// now that a project can send through another provider. The placeholder is never called with:
+// SesProvider refuses every SES call when the credentials are not configured.
+const CLIENT_REGION = AWS_SES_REGION || 'us-east-1';
+
 /**
  * AWS SES Client
  */
 export const ses = new SES({
   apiVersion: '2010-12-01',
-  region: AWS_SES_REGION,
+  region: CLIENT_REGION,
   credentials: {
     accessKeyId: AWS_SES_ACCESS_KEY_ID,
     secretAccessKey: AWS_SES_SECRET_ACCESS_KEY,
@@ -35,7 +40,7 @@ export const ses = new SES({
  * AWS STS Client, used only to look up the account the SES credentials belong to
  */
 const sts = new STS({
-  region: AWS_SES_REGION,
+  region: CLIENT_REGION,
   credentials: {
     accessKeyId: AWS_SES_ACCESS_KEY_ID,
     secretAccessKey: AWS_SES_SECRET_ACCESS_KEY,

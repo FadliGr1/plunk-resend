@@ -26,6 +26,8 @@ import {OutstandingInvoiceService} from '../services/OutstandingInvoiceService.j
 import {QueueService} from '../services/QueueService.js';
 import {SecurityService} from '../services/SecurityService.js';
 import {SES_PROJECT_TAG} from '../services/SESService.js';
+import {EmailProviderService} from '../services/EmailProviderService.js';
+import {mapResendEvent, verifySvixSignature} from '../services/providers/resendWebhook.js';
 import {CatchAsync} from '../utils/asyncHandler.js';
 
 /**
@@ -153,6 +155,338 @@ async function countOrphanedSuppression(
   }
 
   return true;
+}
+
+/**
+ * Record one outbound email event -- Delivery, Open, Click, Bounce or Complaint -- given in the
+ * shape SES publishes it. This is the SNS handler's original logic, moved out unchanged so the
+ * Resend webhook (fork) can feed it events translated into the same shape, and both providers
+ * update emails, contacts, campaigns, the activity feed and reputation limits identically.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export async function processOutboundEvent(body: any, res: Response): Promise<Response> {
+  // Handle outbound email event notifications (existing logic)
+  const eventType = body.eventType as 'Bounce' | 'Delivery' | 'Open' | 'Complaint' | 'Click';
+  const messageId = body.mail?.messageId;
+
+  if (!messageId) {
+    signale.warn('[WEBHOOK] No messageId found in SNS notification');
+    return res.status(400).json({success: false, error: 'No messageId found'});
+  }
+
+  // Look up email by SES messageId
+  const email = await prisma.email.findUnique({
+    where: {messageId},
+    include: {
+      contact: true,
+      project: true,
+    },
+  });
+
+  if (!email) {
+    if (await countOrphanedSuppression(body, messageId)) {
+      return res.status(200).json({success: true});
+    }
+
+    // Error level for the same reason as a signature failure: an event that matches no
+    // email row is silently lost, and SES gives up after its retries. A run of these
+    // means the send path is not stamping `messageId`, which is invisible from outside.
+    signale.error(`[WEBHOOK] ${eventType} event dropped — no email found for messageId: ${messageId}`);
+    return res.status(404).json({success: false, error: 'Email not found'});
+  }
+
+  // Mail addressed to the SES mailbox simulator is a rehearsal of bounce handling, not a
+  // reputation event: it never leaves AWS, and AWS keeps it out of its own bounce rates,
+  // complaint rates, sending quotas and reputation metrics. The event is processed
+  // exactly like any other below -- status transition, activity feed, tracked event,
+  // contact suppression -- but it raises no operator alert and runs no enforcement, so a
+  // sender testing their integration cannot warn or disable their own project. The rates
+  // themselves exclude these emails at the source; see SecurityService.calculateRates.
+  const isSimulated = email.simulated;
+
+  const now = new Date();
+  const updateData: Prisma.EmailUpdateInput = {};
+  const eventName = `email.${eventType.toLowerCase()}`;
+
+  // SNS is at-least-once, so the same bounce or complaint notification arrives again
+  // hours or days later. `email` is the row as it stood before this event, so these read
+  // whether the suppression had already been recorded by an earlier delivery. Everything
+  // below that is not idempotent -- the first-seen timestamps, the operator alert, and
+  // the reputation enforcement that can disable a project -- is gated on them.
+  const alreadyBounced = !!email.bouncedAt;
+  const alreadyComplained = !!email.complainedAt;
+
+  // Set by the Bounce branch when the event counts toward the bounce rate. Only a
+  // permanent bounce does: transient bounces are not counted, and an unknown type is
+  // suppressed but deliberately left out of the rate -- see the branch for why.
+  let countsTowardBounceRate = false;
+  // Set by the Complaint branch. Account suppressions return before reaching it.
+  let countsTowardComplaintRate = false;
+
+  // Base event data with email metadata
+  const baseEventData = {
+    subject: email.subject,
+    from: email.from,
+    fromName: email.fromName,
+    messageId: email.messageId,
+    emailId: email.id,
+    templateId: email.templateId,
+    campaignId: email.campaignId,
+    sourceType: email.sourceType,
+  };
+  let eventData: Record<string, unknown> = baseEventData;
+
+  // A send SES refused because the address is on the account suppression list. Nothing was
+  // delivered and the recipient did nothing, so this is neither a new bounce nor a new
+  // complaint: the email row keeps its status and gets no `bouncedAt`/`complainedAt` (the
+  // rates are counted from those), and there is no alert and no enforcement -- the same
+  // treatment a transient bounce gets. The contact is still unsubscribed, because SES will
+  // drop every later message to the address too. The event is tracked so the activity feed
+  // explains why the email never arrived.
+  const subType =
+    eventType === 'Bounce'
+      ? body.bounce?.bounceSubType
+      : eventType === 'Complaint'
+        ? body.complaint?.complaintSubType
+        : undefined;
+  if (isAccountSuppressed(subType)) {
+    signale.info(
+      `[WEBHOOK] ${eventType} for ${email.contact.email} from ${email.project.name} is an SES account suppression (not counted)`,
+    );
+    // Clears `snoozedUntil` with `subscribed`; see SNOOZE_CLEARED_ON_WRITE in ContactService.
+    await prisma.contact.update({
+      where: {id: email.contactId},
+      data: {subscribed: false, snoozedUntil: null},
+    });
+    await EventService.trackEvent(email.projectId, eventName, email.contactId, email.id, {
+      ...baseEventData,
+      ...(eventType === 'Bounce'
+        ? {bounceType: sesString(body.bounce?.bounceType), bounceSubType: subType}
+        : {complaintSubType: subType}),
+      suppressedByProvider: true,
+    });
+    return res.status(200).json({success: true});
+  }
+
+  // Process event based on type
+  switch (eventType) {
+    case 'Delivery':
+      signale.success(`[WEBHOOK] Delivery confirmed for ${email.contact.email} from ${email.project.name}`);
+      updateData.status = EmailStatus.DELIVERED;
+      updateData.deliveredAt = now;
+      eventData = {
+        ...baseEventData,
+        deliveredAt: now.toISOString(),
+      };
+      break;
+
+    case 'Open':
+      // Counting an automatic fetch as an open would stamp openedAt, move segments and resume
+      // workflows waiting for a real one, so nothing is written for it
+      if (isAutomaticOpen(body.open)) {
+        signale.info(`[WEBHOOK] Automatic open ignored for ${email.contact.email} from ${email.project.name}`);
+        return res.status(200).json({success: true});
+      }
+      // The mark is logged only when it is text, so an unexpected payload cannot make logging
+      // throw and lose an open that would have counted
+      signale.success(
+        `[WEBHOOK] Open received for ${email.contact.email} from ${email.project.name} (isBotEvent: ${typeof body.open?.isBotEvent === 'string' ? body.open.isBotEvent : 'none'})`,
+      );
+      // Only set openedAt on first open
+      if (!email.openedAt) {
+        updateData.openedAt = now;
+      }
+      updateData.opens = (email.opens || 0) + 1;
+      updateData.status = EmailStatus.OPENED;
+      eventData = {
+        ...baseEventData,
+        openedAt: email.openedAt?.toISOString() || now.toISOString(),
+        opens: (email.opens || 0) + 1,
+        isFirstOpen: !email.openedAt,
+      };
+      break;
+
+    case 'Click': {
+      signale.success(`[WEBHOOK] Click received for ${email.contact.email} from ${email.project.name}`);
+      const clickedLink = body.click?.link;
+      // Only set clickedAt on first click
+      if (!email.clickedAt) {
+        updateData.clickedAt = now;
+      }
+      updateData.clicks = (email.clicks || 0) + 1;
+      updateData.status = EmailStatus.CLICKED;
+      eventData = {
+        ...baseEventData,
+        link: clickedLink,
+        clickedAt: email.clickedAt?.toISOString() || now.toISOString(),
+        clicks: (email.clicks || 0) + 1,
+        isFirstClick: !email.clickedAt,
+      };
+      break;
+    }
+
+    case 'Bounce': {
+      const bounceType = body.bounce?.bounceType;
+      const isPermanentBounce = bounceType === 'Permanent';
+      const isTransientBounce = bounceType === 'Transient';
+      // What the receiving server said, so support can answer "why did this bounce"
+      // without the raw SES notification, which is not kept anywhere else.
+      const bounceDetails = {
+        bounceSubType: sesString(body.bounce?.bounceSubType),
+        diagnosticCode: sesString(body.bounce?.bouncedRecipients?.[0]?.diagnosticCode),
+        feedbackId: sesString(body.bounce?.feedbackId),
+      };
+
+      if (isPermanentBounce) {
+        // Hard bounce - counts toward bounce rate and unsubscribes contact
+        signale.warn(`[WEBHOOK] Permanent bounce received for ${email.contact.email} from ${email.project.name}`);
+        updateData.status = EmailStatus.BOUNCED;
+        // The first bounce is the one that happened; a redelivery of that notification
+        // must not move the timestamp forward into a window it does not belong to.
+        updateData.bouncedAt = email.bouncedAt ?? now;
+        countsTowardBounceRate = true;
+        // Unsubscribe contact on permanent bounce. Clearing `snoozedUntil` is what stops
+        // the snooze sweep from resubscribing a hard-bounced address later and mailing it
+        // again. See SNOOZE_CLEARED_ON_WRITE in ContactService.
+        await prisma.contact.update({
+          where: {id: email.contactId},
+          data: {subscribed: false, snoozedUntil: null},
+        });
+        eventData = {
+          ...baseEventData,
+          bounceType,
+          ...bounceDetails,
+          bouncedAt: (email.bouncedAt ?? now).toISOString(),
+        };
+
+        // Send notification about permanent bounce
+        if (!isSimulated && !alreadyBounced) {
+          await NtfyService.notifyEmailBounce(email.project.name, email.projectId, email.contact.email, bounceType);
+        }
+      } else if (isTransientBounce) {
+        // Soft bounce (e.g., out-of-office, mailbox full) - don't count toward bounce rate
+        signale.info(
+          `[WEBHOOK] Transient bounce received for ${email.contact.email} from ${email.project.name} (not counted toward bounce rate)`,
+        );
+        // Don't update email status or unsubscribe contact
+        // Just track the event for visibility
+        eventData = {
+          ...baseEventData,
+          bounceType,
+          ...bounceDetails,
+          transientBounce: true,
+        };
+      } else {
+        // Unknown bounce type - treat as permanent to be safe
+        signale.warn(
+          `[WEBHOOK] Unknown bounce type (${bounceType}) received for ${email.contact.email} from ${email.project.name} - treating as permanent`,
+        );
+        updateData.status = EmailStatus.BOUNCED;
+        updateData.bouncedAt = email.bouncedAt ?? now;
+        // Suppressed like a permanent bounce, but deliberately not counted toward the
+        // bounce rate: an unclassifiable bounce is the one case where we are guessing,
+        // and a guess should not be able to disable a project.
+        // Suppress and clear any snooze, exactly as the permanent-bounce branch does.
+        await prisma.contact.update({
+          where: {id: email.contactId},
+          data: {subscribed: false, snoozedUntil: null},
+        });
+        eventData = {
+          ...baseEventData,
+          bounceType,
+          ...bounceDetails,
+          bouncedAt: (email.bouncedAt ?? now).toISOString(),
+        };
+
+        if (!isSimulated && !alreadyBounced) {
+          await NtfyService.notifyEmailBounce(email.project.name, email.projectId, email.contact.email, bounceType);
+        }
+      }
+      break;
+    }
+
+    case 'Complaint':
+      signale.warn(`[WEBHOOK] Complaint received for ${email.contact.email} from ${email.project.name}`);
+      updateData.status = EmailStatus.COMPLAINED;
+      // As with bounces, keep the timestamp of the complaint that actually arrived.
+      updateData.complainedAt = email.complainedAt ?? now;
+      // Unsubscribe contact on complaint. `snoozedUntil` is cleared so the snooze sweep
+      // can never resubscribe someone who reported this mail as spam.
+      await prisma.contact.update({
+        where: {id: email.contactId},
+        data: {subscribed: false, snoozedUntil: null},
+      });
+      countsTowardComplaintRate = true;
+      // How the mailbox provider classified the report, and the client it came from.
+      // Kept because nothing else stores the SES notification, and these are what tell a
+      // spam-button report apart from a provider-generated one when a sender disputes it.
+      eventData = {
+        ...baseEventData,
+        complainedAt: (email.complainedAt ?? now).toISOString(),
+        complaintFeedbackType: sesString(body.complaint?.complaintFeedbackType),
+        complaintSubType: sesString(body.complaint?.complaintSubType),
+        userAgent: sesString(body.complaint?.userAgent),
+        feedbackId: sesString(body.complaint?.feedbackId),
+        arrivalDate: sesString(body.complaint?.arrivalDate),
+      };
+
+      // Send notification about complaint
+      if (!isSimulated && !alreadyComplained) {
+        await NtfyService.notifyEmailComplaint(email.project.name, email.projectId, email.contact.email);
+      }
+      break;
+
+    default:
+      signale.warn(`[WEBHOOK] Unknown event type: ${eventType}`);
+      return res.status(200).json({success: true});
+  }
+
+  // Update email with new status and timestamps.
+  //
+  // `status` is dropped from the update when it would walk backwards over a
+  // suppression. SES publishes through SNS, which does not guarantee ordering, so the
+  // ordinary sequence "opened, then reported as spam" reaches this handler the other
+  // way round often enough to matter -- one complaint in five, measured. Applying the
+  // Open blindly left the row reading `OPENED` with `complainedAt` set, and anything
+  // that selects complaints by status then silently missed it.
+  await prisma.email.update({
+    where: {id: email.id},
+    // `undefined` leaves the column alone, which is what nextStatus returns when the
+    // event would downgrade a suppression.
+    data: {...updateData, status: nextStatus(email.status, updateData.status as EmailStatus | undefined)},
+  });
+
+  // The campaign counters the stats endpoint reads live on the campaign row, and this
+  // event has just moved one of them. They are not incremented from here: this handler
+  // runs once per recipient per event, so a write per event would serialize thousands of
+  // updates on a single row -- the same reason `sentCount` is not incremented in the send
+  // path either. Marking the campaign costs one Redis SADD, and the sweep recounts it.
+  if (email.campaignId) {
+    await CampaignService.markStatsDirty(email.campaignId);
+  }
+
+  // Track event (this will trigger workflows)
+  await EventService.trackEvent(email.projectId, eventName, email.contactId, email.id, eventData);
+
+  // Check security limits only when this event is a suppression the project has not been
+  // charged for yet. Transient bounces never count. Neither does a redelivered
+  // notification: the rates are computed by counting `bouncedAt`/`complainedAt` rows, so a
+  // second copy of an old event leaves every number exactly where it was. Re-running
+  // enforcement on one could only re-disable a project over history it has already been
+  // judged against -- which is what happened to projects that were manually re-enabled.
+  const isNewSuppression =
+    (countsTowardBounceRate && !alreadyBounced) || (countsTowardComplaintRate && !alreadyComplained);
+  if (isNewSuppression && !isSimulated) {
+    // Only one metric moved, so only that metric's thresholds may disable the project.
+    // One notification is one event type, so it can never be both.
+    const metric = eventType === 'Complaint' ? 'complaint' : 'bounce';
+    // Also counted outside the row, so the rate survives the row being deleted later.
+    await SecurityService.recordSuppression(email.projectId, metric, messageId);
+    await SecurityService.checkAndEnforceSecurityLimits(email.projectId, metric);
+  }
+
+  signale.success(`[WEBHOOK] Processed ${eventType} event for email ${email.id}`);
+  return res.status(200).json({success: true});
 }
 
 /**
@@ -434,331 +768,87 @@ export class Webhooks {
         }
       }
 
-      // Handle outbound email event notifications (existing logic)
-      const eventType = body.eventType as 'Bounce' | 'Delivery' | 'Open' | 'Complaint' | 'Click';
-      const messageId = body.mail?.messageId;
-
-      if (!messageId) {
-        signale.warn('[WEBHOOK] No messageId found in SNS notification');
-        return res.status(400).json({success: false, error: 'No messageId found'});
-      }
-
-      // Look up email by SES messageId
-      const email = await prisma.email.findUnique({
-        where: {messageId},
-        include: {
-          contact: true,
-          project: true,
-        },
-      });
-
-      if (!email) {
-        if (await countOrphanedSuppression(body, messageId)) {
-          return res.status(200).json({success: true});
-        }
-
-        // Error level for the same reason as a signature failure: an event that matches no
-        // email row is silently lost, and SES gives up after its retries. A run of these
-        // means the send path is not stamping `messageId`, which is invisible from outside.
-        signale.error(`[WEBHOOK] ${eventType} event dropped — no email found for messageId: ${messageId}`);
-        return res.status(404).json({success: false, error: 'Email not found'});
-      }
-
-      // Mail addressed to the SES mailbox simulator is a rehearsal of bounce handling, not a
-      // reputation event: it never leaves AWS, and AWS keeps it out of its own bounce rates,
-      // complaint rates, sending quotas and reputation metrics. The event is processed
-      // exactly like any other below -- status transition, activity feed, tracked event,
-      // contact suppression -- but it raises no operator alert and runs no enforcement, so a
-      // sender testing their integration cannot warn or disable their own project. The rates
-      // themselves exclude these emails at the source; see SecurityService.calculateRates.
-      const isSimulated = email.simulated;
-
-      const now = new Date();
-      const updateData: Prisma.EmailUpdateInput = {};
-      const eventName = `email.${eventType.toLowerCase()}`;
-
-      // SNS is at-least-once, so the same bounce or complaint notification arrives again
-      // hours or days later. `email` is the row as it stood before this event, so these read
-      // whether the suppression had already been recorded by an earlier delivery. Everything
-      // below that is not idempotent -- the first-seen timestamps, the operator alert, and
-      // the reputation enforcement that can disable a project -- is gated on them.
-      const alreadyBounced = !!email.bouncedAt;
-      const alreadyComplained = !!email.complainedAt;
-
-      // Set by the Bounce branch when the event counts toward the bounce rate. Only a
-      // permanent bounce does: transient bounces are not counted, and an unknown type is
-      // suppressed but deliberately left out of the rate -- see the branch for why.
-      let countsTowardBounceRate = false;
-      // Set by the Complaint branch. Account suppressions return before reaching it.
-      let countsTowardComplaintRate = false;
-
-      // Base event data with email metadata
-      const baseEventData = {
-        subject: email.subject,
-        from: email.from,
-        fromName: email.fromName,
-        messageId: email.messageId,
-        emailId: email.id,
-        templateId: email.templateId,
-        campaignId: email.campaignId,
-        sourceType: email.sourceType,
-      };
-      let eventData: Record<string, unknown> = baseEventData;
-
-      // A send SES refused because the address is on the account suppression list. Nothing was
-      // delivered and the recipient did nothing, so this is neither a new bounce nor a new
-      // complaint: the email row keeps its status and gets no `bouncedAt`/`complainedAt` (the
-      // rates are counted from those), and there is no alert and no enforcement -- the same
-      // treatment a transient bounce gets. The contact is still unsubscribed, because SES will
-      // drop every later message to the address too. The event is tracked so the activity feed
-      // explains why the email never arrived.
-      const subType =
-        eventType === 'Bounce'
-          ? body.bounce?.bounceSubType
-          : eventType === 'Complaint'
-            ? body.complaint?.complaintSubType
-            : undefined;
-      if (isAccountSuppressed(subType)) {
-        signale.info(
-          `[WEBHOOK] ${eventType} for ${email.contact.email} from ${email.project.name} is an SES account suppression (not counted)`,
-        );
-        // Clears `snoozedUntil` with `subscribed`; see SNOOZE_CLEARED_ON_WRITE in ContactService.
-        await prisma.contact.update({
-          where: {id: email.contactId},
-          data: {subscribed: false, snoozedUntil: null},
-        });
-        await EventService.trackEvent(email.projectId, eventName, email.contactId, email.id, {
-          ...baseEventData,
-          ...(eventType === 'Bounce'
-            ? {bounceType: sesString(body.bounce?.bounceType), bounceSubType: subType}
-            : {complaintSubType: subType}),
-          suppressedByProvider: true,
-        });
-        return res.status(200).json({success: true});
-      }
-
-      // Process event based on type
-      switch (eventType) {
-        case 'Delivery':
-          signale.success(`[WEBHOOK] Delivery confirmed for ${email.contact.email} from ${email.project.name}`);
-          updateData.status = EmailStatus.DELIVERED;
-          updateData.deliveredAt = now;
-          eventData = {
-            ...baseEventData,
-            deliveredAt: now.toISOString(),
-          };
-          break;
-
-        case 'Open':
-          // Counting an automatic fetch as an open would stamp openedAt, move segments and resume
-          // workflows waiting for a real one, so nothing is written for it
-          if (isAutomaticOpen(body.open)) {
-            signale.info(`[WEBHOOK] Automatic open ignored for ${email.contact.email} from ${email.project.name}`);
-            return res.status(200).json({success: true});
-          }
-          // The mark is logged only when it is text, so an unexpected payload cannot make logging
-          // throw and lose an open that would have counted
-          signale.success(
-            `[WEBHOOK] Open received for ${email.contact.email} from ${email.project.name} (isBotEvent: ${typeof body.open?.isBotEvent === 'string' ? body.open.isBotEvent : 'none'})`,
-          );
-          // Only set openedAt on first open
-          if (!email.openedAt) {
-            updateData.openedAt = now;
-          }
-          updateData.opens = (email.opens || 0) + 1;
-          updateData.status = EmailStatus.OPENED;
-          eventData = {
-            ...baseEventData,
-            openedAt: email.openedAt?.toISOString() || now.toISOString(),
-            opens: (email.opens || 0) + 1,
-            isFirstOpen: !email.openedAt,
-          };
-          break;
-
-        case 'Click': {
-          signale.success(`[WEBHOOK] Click received for ${email.contact.email} from ${email.project.name}`);
-          const clickedLink = body.click?.link;
-          // Only set clickedAt on first click
-          if (!email.clickedAt) {
-            updateData.clickedAt = now;
-          }
-          updateData.clicks = (email.clicks || 0) + 1;
-          updateData.status = EmailStatus.CLICKED;
-          eventData = {
-            ...baseEventData,
-            link: clickedLink,
-            clickedAt: email.clickedAt?.toISOString() || now.toISOString(),
-            clicks: (email.clicks || 0) + 1,
-            isFirstClick: !email.clickedAt,
-          };
-          break;
-        }
-
-        case 'Bounce': {
-          const bounceType = body.bounce?.bounceType;
-          const isPermanentBounce = bounceType === 'Permanent';
-          const isTransientBounce = bounceType === 'Transient';
-          // What the receiving server said, so support can answer "why did this bounce"
-          // without the raw SES notification, which is not kept anywhere else.
-          const bounceDetails = {
-            bounceSubType: sesString(body.bounce?.bounceSubType),
-            diagnosticCode: sesString(body.bounce?.bouncedRecipients?.[0]?.diagnosticCode),
-            feedbackId: sesString(body.bounce?.feedbackId),
-          };
-
-          if (isPermanentBounce) {
-            // Hard bounce - counts toward bounce rate and unsubscribes contact
-            signale.warn(`[WEBHOOK] Permanent bounce received for ${email.contact.email} from ${email.project.name}`);
-            updateData.status = EmailStatus.BOUNCED;
-            // The first bounce is the one that happened; a redelivery of that notification
-            // must not move the timestamp forward into a window it does not belong to.
-            updateData.bouncedAt = email.bouncedAt ?? now;
-            countsTowardBounceRate = true;
-            // Unsubscribe contact on permanent bounce. Clearing `snoozedUntil` is what stops
-            // the snooze sweep from resubscribing a hard-bounced address later and mailing it
-            // again. See SNOOZE_CLEARED_ON_WRITE in ContactService.
-            await prisma.contact.update({
-              where: {id: email.contactId},
-              data: {subscribed: false, snoozedUntil: null},
-            });
-            eventData = {
-              ...baseEventData,
-              bounceType,
-              ...bounceDetails,
-              bouncedAt: (email.bouncedAt ?? now).toISOString(),
-            };
-
-            // Send notification about permanent bounce
-            if (!isSimulated && !alreadyBounced) {
-              await NtfyService.notifyEmailBounce(email.project.name, email.projectId, email.contact.email, bounceType);
-            }
-          } else if (isTransientBounce) {
-            // Soft bounce (e.g., out-of-office, mailbox full) - don't count toward bounce rate
-            signale.info(
-              `[WEBHOOK] Transient bounce received for ${email.contact.email} from ${email.project.name} (not counted toward bounce rate)`,
-            );
-            // Don't update email status or unsubscribe contact
-            // Just track the event for visibility
-            eventData = {
-              ...baseEventData,
-              bounceType,
-              ...bounceDetails,
-              transientBounce: true,
-            };
-          } else {
-            // Unknown bounce type - treat as permanent to be safe
-            signale.warn(
-              `[WEBHOOK] Unknown bounce type (${bounceType}) received for ${email.contact.email} from ${email.project.name} - treating as permanent`,
-            );
-            updateData.status = EmailStatus.BOUNCED;
-            updateData.bouncedAt = email.bouncedAt ?? now;
-            // Suppressed like a permanent bounce, but deliberately not counted toward the
-            // bounce rate: an unclassifiable bounce is the one case where we are guessing,
-            // and a guess should not be able to disable a project.
-            // Suppress and clear any snooze, exactly as the permanent-bounce branch does.
-            await prisma.contact.update({
-              where: {id: email.contactId},
-              data: {subscribed: false, snoozedUntil: null},
-            });
-            eventData = {
-              ...baseEventData,
-              bounceType,
-              ...bounceDetails,
-              bouncedAt: (email.bouncedAt ?? now).toISOString(),
-            };
-
-            if (!isSimulated && !alreadyBounced) {
-              await NtfyService.notifyEmailBounce(email.project.name, email.projectId, email.contact.email, bounceType);
-            }
-          }
-          break;
-        }
-
-        case 'Complaint':
-          signale.warn(`[WEBHOOK] Complaint received for ${email.contact.email} from ${email.project.name}`);
-          updateData.status = EmailStatus.COMPLAINED;
-          // As with bounces, keep the timestamp of the complaint that actually arrived.
-          updateData.complainedAt = email.complainedAt ?? now;
-          // Unsubscribe contact on complaint. `snoozedUntil` is cleared so the snooze sweep
-          // can never resubscribe someone who reported this mail as spam.
-          await prisma.contact.update({
-            where: {id: email.contactId},
-            data: {subscribed: false, snoozedUntil: null},
-          });
-          countsTowardComplaintRate = true;
-          // How the mailbox provider classified the report, and the client it came from.
-          // Kept because nothing else stores the SES notification, and these are what tell a
-          // spam-button report apart from a provider-generated one when a sender disputes it.
-          eventData = {
-            ...baseEventData,
-            complainedAt: (email.complainedAt ?? now).toISOString(),
-            complaintFeedbackType: sesString(body.complaint?.complaintFeedbackType),
-            complaintSubType: sesString(body.complaint?.complaintSubType),
-            userAgent: sesString(body.complaint?.userAgent),
-            feedbackId: sesString(body.complaint?.feedbackId),
-            arrivalDate: sesString(body.complaint?.arrivalDate),
-          };
-
-          // Send notification about complaint
-          if (!isSimulated && !alreadyComplained) {
-            await NtfyService.notifyEmailComplaint(email.project.name, email.projectId, email.contact.email);
-          }
-          break;
-
-        default:
-          signale.warn(`[WEBHOOK] Unknown event type: ${eventType}`);
-          return res.status(200).json({success: true});
-      }
-
-      // Update email with new status and timestamps.
-      //
-      // `status` is dropped from the update when it would walk backwards over a
-      // suppression. SES publishes through SNS, which does not guarantee ordering, so the
-      // ordinary sequence "opened, then reported as spam" reaches this handler the other
-      // way round often enough to matter -- one complaint in five, measured. Applying the
-      // Open blindly left the row reading `OPENED` with `complainedAt` set, and anything
-      // that selects complaints by status then silently missed it.
-      await prisma.email.update({
-        where: {id: email.id},
-        // `undefined` leaves the column alone, which is what nextStatus returns when the
-        // event would downgrade a suppression.
-        data: {...updateData, status: nextStatus(email.status, updateData.status as EmailStatus | undefined)},
-      });
-
-      // The campaign counters the stats endpoint reads live on the campaign row, and this
-      // event has just moved one of them. They are not incremented from here: this handler
-      // runs once per recipient per event, so a write per event would serialize thousands of
-      // updates on a single row -- the same reason `sentCount` is not incremented in the send
-      // path either. Marking the campaign costs one Redis SADD, and the sweep recounts it.
-      if (email.campaignId) {
-        await CampaignService.markStatsDirty(email.campaignId);
-      }
-
-      // Track event (this will trigger workflows)
-      await EventService.trackEvent(email.projectId, eventName, email.contactId, email.id, eventData);
-
-      // Check security limits only when this event is a suppression the project has not been
-      // charged for yet. Transient bounces never count. Neither does a redelivered
-      // notification: the rates are computed by counting `bouncedAt`/`complainedAt` rows, so a
-      // second copy of an old event leaves every number exactly where it was. Re-running
-      // enforcement on one could only re-disable a project over history it has already been
-      // judged against -- which is what happened to projects that were manually re-enabled.
-      const isNewSuppression =
-        (countsTowardBounceRate && !alreadyBounced) || (countsTowardComplaintRate && !alreadyComplained);
-      if (isNewSuppression && !isSimulated) {
-        // Only one metric moved, so only that metric's thresholds may disable the project.
-        // One notification is one event type, so it can never be both.
-        const metric = eventType === 'Complaint' ? 'complaint' : 'bounce';
-        // Also counted outside the row, so the rate survives the row being deleted later.
-        await SecurityService.recordSuppression(email.projectId, metric, messageId);
-        await SecurityService.checkAndEnforceSecurityLimits(email.projectId, metric);
-      }
-
-      signale.success(`[WEBHOOK] Processed ${eventType} event for email ${email.id}`);
-      return res.status(200).json({success: true});
+      // Handle outbound email event notifications (shared with the Resend webhook)
+      return await processOutboundEvent(body, res);
     } catch (error) {
       signale.error('[WEBHOOK] Error processing SNS webhook:', error);
       // Always return 200 to prevent SNS from retrying
+      return res.status(200).json({success: true});
+    }
+  }
+
+  /**
+   * Fork: receive Resend webhook events for one project.
+   *
+   * The URL carries the project because a Resend team can be shared -- by several Plunk
+   * projects, or by other applications sending through the same account -- and every event
+   * for the team arrives at every endpoint. The project's own signing secret authenticates
+   * the request, and events for emails that are not this project's are acknowledged and
+   * dropped, so a shared team never produces retries or cross-project writes.
+   */
+  @Post('resend/:projectId')
+  @CatchAsync
+  public async receiveResendWebhook(req: Request, res: Response) {
+    const projectId = String(req.params.projectId ?? '');
+
+    let secret: string | null = null;
+    try {
+      secret = await EmailProviderService.getResendWebhookSecret(projectId);
+    } catch (error) {
+      signale.error(`[WEBHOOK] Could not read the Resend webhook secret for project ${projectId}:`, error);
+    }
+    if (!secret) {
+      return res.status(404).json({success: false, error: 'Resend webhook is not configured for this project'});
+    }
+
+    const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(typeof req.body === 'string' ? req.body : '');
+    const valid = verifySvixSignature(
+      rawBody,
+      {
+        id: req.get('svix-id') ?? undefined,
+        timestamp: req.get('svix-timestamp') ?? undefined,
+        signature: req.get('svix-signature') ?? undefined,
+      },
+      secret,
+    );
+    if (!valid) {
+      signale.warn(`[WEBHOOK] Resend signature verification failed for project ${projectId}`);
+      return res.status(401).json({success: false, error: 'Invalid signature'});
+    }
+
+    try {
+      const mapped = mapResendEvent(JSON.parse(rawBody.toString('utf8')));
+
+      if (mapped.kind === 'ignore') {
+        return res.status(200).json({success: true, ignored: mapped.reason});
+      }
+
+      const email = await prisma.email.findUnique({
+        where: {messageId: mapped.messageId},
+        select: {id: true, projectId: true, status: true},
+      });
+
+      // Not this project's email: another project on the same Resend team, or another
+      // application's mail. Acknowledge so Resend does not retry it.
+      if (email ? email.projectId !== projectId : mapped.projectTag !== projectId) {
+        return res.status(200).json({success: true, ignored: 'not an email of this project'});
+      }
+
+      if (mapped.kind === 'failed') {
+        if (email) {
+          await prisma.email.update({
+            where: {id: email.id},
+            data: {status: EmailStatus.FAILED, error: `Resend: ${mapped.reason}`},
+          });
+          signale.warn(`[WEBHOOK] Resend could not send email ${email.id}: ${mapped.reason}`);
+        }
+        return res.status(200).json({success: true});
+      }
+
+      return await processOutboundEvent(mapped.body, res);
+    } catch (error) {
+      signale.error('[WEBHOOK] Error processing Resend webhook:', error);
+      // As with SNS: acknowledge, so a payload that keeps failing is not redelivered forever
       return res.status(200).json({success: true});
     }
   }

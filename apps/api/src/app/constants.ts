@@ -45,10 +45,14 @@ export const S3_PREFIX = validateEnv('S3_PREFIX', '')
   .replace(/^\/+|\/+$/g, '');
 export const S3_ENABLED = S3_ACCESS_KEY_ID !== '' && S3_ACCESS_KEY_SECRET !== '';
 
-// AWS SES (required for email sending)
-export const AWS_SES_REGION = validateEnv('AWS_SES_REGION');
-export const AWS_SES_ACCESS_KEY_ID = validateEnv('AWS_SES_ACCESS_KEY_ID');
-export const AWS_SES_SECRET_ACCESS_KEY = validateEnv('AWS_SES_SECRET_ACCESS_KEY');
+// AWS SES. Required only when a project sends through SES (the default provider). An
+// instance whose projects all send through another provider (Settings → Email providers)
+// can leave these unset; SES calls then fail with a clear error instead of the API refusing
+// to start.
+export const AWS_SES_REGION = validateEnv('AWS_SES_REGION', '');
+export const AWS_SES_ACCESS_KEY_ID = validateEnv('AWS_SES_ACCESS_KEY_ID', '');
+export const AWS_SES_SECRET_ACCESS_KEY = validateEnv('AWS_SES_SECRET_ACCESS_KEY', '');
+export const SES_CONFIGURED = AWS_SES_REGION !== '' && AWS_SES_ACCESS_KEY_ID !== '' && AWS_SES_SECRET_ACCESS_KEY !== '';
 
 // Custom MAIL FROM subdomain used to construct `<subdomain>.<your-domain>`
 // when a domain is added. Defaults to `plunk`. Override when `plunk.<your-domain>`
